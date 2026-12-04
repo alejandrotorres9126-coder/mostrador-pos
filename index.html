@@ -205,10 +205,12 @@
   .prod-photo img{width:100%; height:100%; object-fit:cover; display:block;}
   .prod-photo.ph-placeholder{display:flex; align-items:center; justify-content:center; color:var(--ink-faint);}
   .prod-photo.ph-placeholder svg{width:32%; height:32%;}
-  .thumb-sm{width:34px; height:34px; border-radius:6px; overflow:hidden; background:var(--surface); border:1px solid var(--border-soft); flex:none;}
+  .thumb-sm{display:block; width:34px; height:34px; border-radius:6px; overflow:hidden; background:var(--surface); border:1px solid var(--border-soft); flex:none;}
   .thumb-sm img{width:100%; height:100%; object-fit:cover; display:block;}
   .thumb-sm.ph-placeholder{display:flex; align-items:center; justify-content:center; color:var(--ink-faint);}
   .thumb-sm.ph-placeholder svg{width:58%; height:58%;}
+  .thumb-zoom{cursor:zoom-in; transition:transform .12s ease, box-shadow .12s ease;}
+  .thumb-zoom:hover{transform:scale(1.18); box-shadow:0 3px 10px rgba(0,0,0,.22); position:relative; z-index:1;}
 
   /* ---------- Vender tab ---------- */
   .pos-grid{
@@ -904,6 +906,15 @@
           </div>
           <p class="hint" style="margin-top:10px; max-width:560px;">En el panel de vendedor el recargo por QR/Posnet se aplica solo, sin poder editarlo, y no hay opción de descuento manual — eso queda reservado a este panel.</p>
 
+          <div class="section-title" id="factoryResetTitle" style="display:none;">Reseteo de fábrica</div>
+          <p class="hint" id="factoryResetHint" style="margin-top:-4px; margin-bottom:10px; max-width:560px; display:none;">Borra para siempre todos los productos, el stock, los clientes, las ventas, los cierres de caja, las cajas configuradas (queda una sola "Caja 1" en blanco) y los administradores secundarios que hayas creado — para dejar el sistema listo para usar en otro evento. Tu cuenta de administrador principal nunca se borra. Esta acción no se puede deshacer.</p>
+          <div id="factoryResetWrap" style="display:none;">
+            <div class="seller-add-row">
+              <input type="text" id="factoryResetConfirmInput" placeholder="Escribí BORRAR TODO para confirmar" autocomplete="off">
+              <button class="btn sm danger-text" id="factoryResetBtn" type="button" disabled>Resetear a fábrica</button>
+            </div>
+          </div>
+
           <div class="section-title">Acerca de</div>
           <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
             <img id="aboutLogoImg" alt="La Junta Producciones" style="height:26px; width:auto; display:block;">
@@ -949,6 +960,18 @@
     <div class="modal-foot">
       <button class="btn ghost" id="cancelProductBtn">Cancelar</button>
       <button class="btn primary" id="saveProductBtn">Guardar</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="photoLightboxOverlay">
+  <div class="modal photo-lightbox-modal">
+    <div class="modal-head">
+      <h3 id="photoLightboxTitle">Foto del producto</h3>
+      <button class="btn icon ghost" id="closePhotoLightboxBtn">✕</button>
+    </div>
+    <div class="modal-body" style="align-items:center;">
+      <img id="photoLightboxImg" src="" alt="" style="width:100%; max-height:65vh; object-fit:contain; border-radius:8px; background:var(--surface); display:block;">
     </div>
   </div>
 </div>
@@ -1385,6 +1408,51 @@ var __secondaryAdminAppCounter = 0;
     });
   }
 
+  // Reseteo de fábrica: borra TODOS los datos operativos (productos, stock, clientes,
+  // ventas, cierres de caja, las cajas configuradas y los administradores secundarios)
+  // para dejar el sistema listo para otro evento. No toca la configuración del negocio
+  // (nombre, dirección, recargos) ni el historial de accesos/auditoría, y NUNCA borra
+  // la cuenta del administrador principal que ejecuta la acción — eso queda protegido
+  // también a nivel de las reglas de Firestore. Solo el administrador principal puede
+  // llamar a esta función (gateado en la UI y en las reglas).
+  function factoryReset(){
+    if(!sessionIsRootAdmin || !auth.currentUser) return Promise.reject(new Error("Solo el administrador principal puede resetear la app"));
+    var myUid = auth.currentUser.uid;
+    return getDocs(collection(db,"admins")).then(function(adminSnap){
+      var adminDeletions = adminSnap.docs
+        .filter(function(d){ return d.id !== myUid; })
+        .map(function(d){ return doc(db,"admins", d.id); });
+
+      var deletions = []
+        .concat(state.products.map(function(p){ return productRef(p.id); }))
+        .concat(state.sellers.map(function(s){ return sellerRef(s.id); }))
+        .concat(state.customers.map(function(c){ return customerRef(c.id); }))
+        .concat(state.cashClosures.map(function(c){ return closureRef(c.id); }))
+        .concat(state.sales.map(function(s){ return doc(db,"sales",s.id); }))
+        .concat(state.cajas.map(function(c){ return cajaRef(c.id); }))
+        .concat(adminDeletions);
+
+      var chunks = [];
+      for(var i=0;i<deletions.length;i+=400){ chunks.push(deletions.slice(i,i+400)); }
+      var chain = Promise.resolve();
+      chunks.forEach(function(chunk){
+        chain = chain.then(function(){
+          var b = writeBatch(db);
+          chunk.forEach(function(ref){ b.delete(ref); });
+          return b.commit();
+        });
+      });
+      return chain.then(function(){
+        var b2 = writeBatch(db);
+        b2.set(cajaRef(DEFAULT_CAJA_ID), defaultCajas()[0]);
+        b2.set(doc(db,"meta","counters"), {nextSaleNumber:1001});
+        return b2.commit();
+      }).then(function(){
+        writeAuditLog("factory_reset", {by: auth.currentUser.email, deletedAdmins: adminDeletions.length});
+      });
+    });
+  }
+
   document.addEventListener("DOMContentLoaded", function(){ domReady = true; tryStart(); });
   onAuthStateChanged(auth, function(user){ if(user){ bootstrapData(); } });
   signInAnonymously(auth).catch(function(e){
@@ -1462,12 +1530,23 @@ var __secondaryAdminAppCounter = 0;
     return 0;
   }
 
-  function productPhotoHtml(p, cls){
+  function productPhotoHtml(p, cls, clickableZoom){
     cls = cls || "prod-photo";
     if(p.photo){
-      return '<span class="' + cls + '"><img src="' + p.photo + '" alt=""></span>';
+      var zoomCls = clickableZoom ? " thumb-zoom" : "";
+      return '<span class="' + cls + zoomCls + '"><img src="' + p.photo + '" alt=""></span>';
     }
     return '<span class="' + cls + ' ph-placeholder">' + PLACEHOLDER_ICON + '</span>';
+  }
+
+  function openPhotoLightbox(src, name){
+    document.getElementById("photoLightboxImg").src = src;
+    document.getElementById("photoLightboxImg").alt = name || "";
+    document.getElementById("photoLightboxTitle").textContent = name || "Foto del producto";
+    document.getElementById("photoLightboxOverlay").classList.add("show");
+  }
+  function closePhotoLightbox(){
+    document.getElementById("photoLightboxOverlay").classList.remove("show");
   }
 
   function methodDefaultSurcharge(method){
@@ -1581,13 +1660,24 @@ var __secondaryAdminAppCounter = 0;
     var email = username + ADMIN_DOMAIN;
     var btn = document.getElementById("adminLoginBtn");
     btn.disabled = true;
-    signInWithEmailAndPassword(auth, email, val).then(function(){
-      loginSuccess("admin", null);
-      btn.disabled = false;
+    signInWithEmailAndPassword(auth, email, val).then(function(cred){
+      return getDoc(doc(db,"admins",cred.user.uid)).then(function(snap){
+        if(!snap.exists()){
+          return signOut(auth).then(function(){
+            var err = new Error("admin revoked");
+            err.code = "app/admin-revoked";
+            throw err;
+          });
+        }
+        sessionIsRootAdmin = snap.data().root === true;
+        loginSuccess("admin", null);
+        btn.disabled = false;
+      });
     }).catch(function(e){
       console.error(e);
       var msg = "Contraseña incorrecta";
       if(e && e.code === "auth/too-many-requests") msg = "Demasiados intentos — esperá un momento y volvé a probar";
+      if(e && e.code === "app/admin-revoked") msg = "Esta cuenta de administrador ya no tiene acceso";
       toast(msg, true);
       input.value = ""; input.focus();
       btn.disabled = false;
@@ -1642,15 +1732,11 @@ var __secondaryAdminAppCounter = 0;
     var who = role === "admin" ? "Administrador" : ((findSeller(sellerId)||{}).name || "");
     toast("Hola, " + who);
     if(role === "admin" && auth.currentUser){
-      getDoc(doc(db,"admins",auth.currentUser.uid)).then(function(snap){
-        sessionIsRootAdmin = snap.exists() && snap.data().root === true;
-        if(currentTab === "config") renderConfig();
-        writeAuditLog("admin_login", {
-          email: auth.currentUser.email,
-          root: sessionIsRootAdmin,
-          userAgent: (typeof navigator !== "undefined" && navigator.userAgent) ? navigator.userAgent : ""
-        });
-      }).catch(function(){ sessionIsRootAdmin = false; });
+      writeAuditLog("admin_login", {
+        email: auth.currentUser.email,
+        root: sessionIsRootAdmin,
+        userAgent: (typeof navigator !== "undefined" && navigator.userAgent) ? navigator.userAgent : ""
+      });
     } else {
       sessionIsRootAdmin = false;
     }
@@ -1982,7 +2068,7 @@ var __secondaryAdminAppCounter = 0;
       var mi = marginInfo(p);
       var ms = marginStatus(mi.pct);
       return '<tr data-id="' + p.id + '">' +
-        '<td>' + productPhotoHtml(p, "thumb-sm") + '</td>' +
+        '<td>' + productPhotoHtml(p, "thumb-sm", true) + '</td>' +
         '<td><div style="font-weight:600;">' + escapeHtml(p.name) + '</div>' + (p.sku ? '<div class="hint">' + escapeHtml(p.sku) + '</div>' : '') + '</td>' +
         '<td><span class="chip neutral">' + escapeHtml(p.category) + '</span></td>' +
         '<td class="num price-cell"><input type="number" class="price-input" value="' + p.price + '" min="0" step="1" style="width:84px; text-align:right; padding:5px 7px; border:1px solid var(--border); border-radius:6px; font-family:inherit; background:var(--surface);"></td>' +
@@ -2035,6 +2121,13 @@ var __secondaryAdminAppCounter = 0;
       });
       tr.querySelector(".edit-btn").addEventListener("click", function(){ openProductModal(findProduct(id)); });
       tr.querySelector(".del-btn").addEventListener("click", function(){ confirmDeleteProduct(id, tr); });
+      var zoomEl = tr.querySelector(".thumb-zoom");
+      if(zoomEl){
+        zoomEl.addEventListener("click", function(){
+          var p = findProduct(id);
+          if(p && p.photo) openPhotoLightbox(p.photo, p.name);
+        });
+      }
     });
   }
 
@@ -2573,6 +2666,9 @@ var __secondaryAdminAppCounter = 0;
     var loginsTitle = document.getElementById("adminLoginsTitle");
     var loginsHint = document.getElementById("adminLoginsHint");
     var loginsWrap = document.getElementById("adminLoginsWrap");
+    var factoryTitle = document.getElementById("factoryResetTitle");
+    var factoryHint = document.getElementById("factoryResetHint");
+    var factoryWrap = document.getElementById("factoryResetWrap");
     if(sessionIsRootAdmin){
       if(adminsTitle) adminsTitle.style.display = "";
       if(adminsHint) adminsHint.style.display = "";
@@ -2582,6 +2678,9 @@ var __secondaryAdminAppCounter = 0;
       if(loginsHint) loginsHint.style.display = "";
       if(loginsWrap) loginsWrap.style.display = "";
       renderAdminLoginsList();
+      if(factoryTitle) factoryTitle.style.display = "";
+      if(factoryHint) factoryHint.style.display = "";
+      if(factoryWrap) factoryWrap.style.display = "";
     } else {
       if(adminsTitle) adminsTitle.style.display = "none";
       if(adminsHint) adminsHint.style.display = "none";
@@ -2589,6 +2688,9 @@ var __secondaryAdminAppCounter = 0;
       if(loginsTitle) loginsTitle.style.display = "none";
       if(loginsHint) loginsHint.style.display = "none";
       if(loginsWrap) loginsWrap.style.display = "none";
+      if(factoryTitle) factoryTitle.style.display = "none";
+      if(factoryHint) factoryHint.style.display = "none";
+      if(factoryWrap) factoryWrap.style.display = "none";
     }
   }
 
@@ -3476,6 +3578,8 @@ var __secondaryAdminAppCounter = 0;
         if(confirmOverlay.classList.contains("show")) closeConfirmSaleModal();
         var dispatchOv = document.getElementById("dispatchOverlay");
         if(dispatchOv && dispatchOv.classList.contains("show")) closeDispatchModal();
+        var photoOv = document.getElementById("photoLightboxOverlay");
+        if(photoOv && photoOv.classList.contains("show")) closePhotoLightbox();
       }
     });
 
@@ -3547,6 +3651,8 @@ var __secondaryAdminAppCounter = 0;
     document.getElementById("cancelProductBtn").addEventListener("click", closeProductModal);
     document.getElementById("saveProductBtn").addEventListener("click", saveProduct);
     document.getElementById("productOverlay").addEventListener("click", function(e){ if(e.target.id === "productOverlay") closeProductModal(); });
+    document.getElementById("closePhotoLightboxBtn").addEventListener("click", closePhotoLightbox);
+    document.getElementById("photoLightboxOverlay").addEventListener("click", function(e){ if(e.target.id === "photoLightboxOverlay") closePhotoLightbox(); });
     document.getElementById("pfPrice").addEventListener("input", updatePfMarginHint);
     document.getElementById("pfCost").addEventListener("input", updatePfMarginHint);
 
@@ -3675,6 +3781,29 @@ var __secondaryAdminAppCounter = 0;
       pendingReset = true;
       document.getElementById("resetDataBtn").textContent = "¿Seguro? Tocá de nuevo para confirmar";
       setTimeout(function(){ pendingReset = false; document.getElementById("resetDataBtn").textContent = "Restablecer datos de ejemplo"; }, 3500);
+    });
+
+    document.getElementById("factoryResetConfirmInput").addEventListener("input", function(e){
+      var ok = e.target.value.trim().toUpperCase() === "BORRAR TODO";
+      document.getElementById("factoryResetBtn").disabled = !ok;
+    });
+    document.getElementById("factoryResetBtn").addEventListener("click", function(){
+      var input = document.getElementById("factoryResetConfirmInput");
+      var btn = document.getElementById("factoryResetBtn");
+      if(input.value.trim().toUpperCase() !== "BORRAR TODO") return;
+      btn.disabled = true;
+      btn.textContent = "Reseteando...";
+      factoryReset().then(function(){
+        cart = [];
+        input.value = "";
+        toast("Reseteo de fábrica completo. Iniciá sesión de nuevo.");
+        logout();
+      }).catch(function(e){
+        console.error(e);
+        btn.textContent = "Resetear a fábrica";
+        btn.disabled = false;
+        toast("No se pudo resetear. Intentá de nuevo.", true);
+      });
     });
 
     document.getElementById("logoutBtn").addEventListener("click", logout);
